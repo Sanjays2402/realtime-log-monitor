@@ -6,7 +6,7 @@ object it:
   1. downloads and parses the file as JSON-lines records
      (malformed lines are counted, never fatal),
   2. runs detectors over the records:
-     - severity == "ERROR" records (the classic alert trigger),
+     - error and higher severity records (the classic alert trigger),
      - 5xx HTTP status-code spikes,
      - error-rate threshold breaches,
      - latency p99 threshold breaches,
@@ -167,7 +167,7 @@ def _dominant_service(records):
 # Detectors
 # ---------------------------------------------------------------------------
 def _is_error(record):
-    return str(record.get("severity", "")).upper() == "ERROR"
+    return str(record.get("severity", "")).upper() in {"ERROR", "CRITICAL", "FATAL", "ALERT", "EMERGENCY"}
 
 
 def _status_code(record):
