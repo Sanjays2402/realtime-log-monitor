@@ -288,6 +288,19 @@ def test_template_yaml_smoke_check():
 # ---------------------------------------------------------------------------
 # New detectors: 5xx spike, error-rate threshold, latency p99 threshold
 # ---------------------------------------------------------------------------
+@pytest.mark.parametrize("status", ["1e999", '"Infinity"', '"NaN"'])
+def test_invalid_status_does_not_hide_later_error(status):
+    line = '{"severity": "INFO", "status": ' + status + '}'
+    _s3_object([line, _rec("ERROR", "upstream timeout", status_code=504)])
+
+    result = app._process_object("logs-bucket", "app/2026-09-13.jsonl")
+
+    assert app._status_code(json.loads(line)) is None
+    assert result["fivexx"] == 1
+    assert sns_mock.publish.call_count == 1
+    assert "upstream timeout" in sns_mock.publish.call_args.kwargs["Message"]
+
+
 def test_fivexx_spike_detector_fires_alert_without_error_severity():
     # 6 responses with 5xx status, all marked INFO — the 5xx detector
     # (default threshold 5) must still raise an alert.

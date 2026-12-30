@@ -177,7 +177,7 @@ def _status_code(record):
         return None
     try:
         return int(float(raw))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
 
 
