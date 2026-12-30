@@ -438,3 +438,17 @@ def test_generate_sample_logs_produces_valid_demo_file(tmp_path):
     assert fivexx >= 10
     # Timestamps are monotonic and ISO-8601.
     assert [r["ts"] for r in rows] == sorted(r["ts"] for r in rows)
+
+
+def test_higher_severities_count_in_metrics_and_consolidated_alert():
+    levels = ["critical", "FATAL", "ALERT", "EMERGENCY"]
+    _s3_object([_rec(level, f"failure {level}") for level in levels] + [_rec("WARN", "slow")])
+    app.lambda_handler(_event(), None)
+
+    assert next(m for m in _metric("ErrorsSeen") if m.get("Dimensions"))["Value"] == 4
+    assert next(m for m in _metric("ErrorRate") if m.get("Dimensions"))["Value"] == pytest.approx(0.8)
+    sns_mock.publish.assert_called_once()
+    alert = sns_mock.publish.call_args.kwargs
+    assert "4 error(s)" in alert["Subject"]
+    for level in levels:
+        assert f"failure {level}" in alert["Message"]

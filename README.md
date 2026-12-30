@@ -21,9 +21,9 @@ Built with AWS SAM (Python 3.12). Everything is free-tier friendly.
 2. **Parse.** The Lambda streams the object and parses it as JSON-lines.
    Malformed lines are *counted* in the `MalformedLines` metric — never fatal.
 3. **Detect.** Four detectors run over every file's records:
-   - `ERROR` records (`severity == "ERROR"`, case-insensitive) — the classic trigger;
+   - Records with severity `ERROR`, `CRITICAL`, `FATAL`, `ALERT` or `EMERGENCY` (case-insensitive) — the classic trigger;
    - **5xx spike**: ≥ `FIVEXX_THRESHOLD` responses with `status_code` 500–599;
-   - **error rate**: `ERROR` records / total records ≥ `ERROR_RATE_THRESHOLD`;
+   - **error rate**: error records / total records ≥ `ERROR_RATE_THRESHOLD`;
    - **latency p99**: p99 of `latency_ms` / `duration_ms` ≥ `LATENCY_P99_THRESHOLD_MS`.
    Every detector that fires is named in the alert subject (`[5xx_spike]`)
    and detailed in the email body.
@@ -57,7 +57,7 @@ Detector thresholds are Lambda environment variables (set in
 |---|---|---|
 | `ERROR_SUMMARY_LIMIT` | `5` | Max error summaries listed in the alert email |
 | `FIVEXX_THRESHOLD` | `5` | 5xx `status_code` responses per file that trip the 5xx-spike detector |
-| `ERROR_RATE_THRESHOLD` | `0.10` | `ERROR` fraction of records that trips the error-rate detector |
+| `ERROR_RATE_THRESHOLD` | `0.10` | Error fraction of records that trips the error-rate detector |
 | `LATENCY_P99_THRESHOLD_MS` | `2000` | p99 of `latency_ms`/`duration_ms` (ms) that trips the latency detector |
 | `METRIC_NAMESPACE` | `LogMonitoring` | CloudWatch namespace |
 | `EXPECTED_SUFFIX` | `.jsonl` | File suffix processed (matches the S3 trigger filter) |
