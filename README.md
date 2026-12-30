@@ -168,7 +168,7 @@ By using this project you agree to the following.
 - **Cloud costs and security.** If you deploy this, you are responsible for its security configuration and for any charges from your cloud provider.
 - **Third parties.** Names, logos, APIs, and services of others belong to their owners and are used for identification only; no affiliation or endorsement is implied.
 - **Your statutory rights.** Nothing here limits rights that cannot be waived by agreement, including under consumer-protection laws in the USA, Canada (including Quebec), and India (Consumer Protection Act, 2019).
-- **License.** No open-source license is granted. All rights reserved; you may view and fork this repository only as GitHub's Terms of Service allow.
+- **License.** Released under the [MIT License](LICENSE).
 
 ## Content, Assets & Fair Use
 
