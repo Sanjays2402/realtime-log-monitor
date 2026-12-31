@@ -1,6 +1,7 @@
 """pytest suite for the LogProcessor Lambda — all AWS calls mocked."""
 import io
 import json
+import math
 import os
 import sys
 import types
@@ -383,8 +384,59 @@ def test_latency_p99_detector_fires_and_emits_metric():
     assert any(not m.get("Dimensions") for m in _metric("LatencyP99"))
 
 
-def test_no_latency_samples_means_no_latency_metric():
-    _s3_object([_rec("INFO", "ok"), _rec("INFO", "fine")])
+@pytest.mark.parametrize("latency", [
+    "Infinity", "-Infinity", "NaN", math.inf, -math.inf, math.nan,
+    pytest.param(10**400, id="overflowing-integer"),
+])
+def test_unusable_latency_is_not_counted(latency):
+    findings, stats = app._detect([
+        _rec("INFO", latency_ms=latency),
+        _rec("INFO", latency_ms=125),
+    ])
+
+    assert findings == []
+    assert stats["latency_samples"] == 1
+    assert stats["latency_p99"] == 125
+
+
+def test_unusable_primary_latency_allows_duration_fallback():
+    assert app._latency_ms({"latency_ms": "Infinity", "duration_ms": 125}) == 125
+
+
+@pytest.mark.parametrize("latency_json", ['"Infinity"', "1e400"])
+def test_unusable_latency_does_not_drop_file_metrics(latency_json):
+    _s3_object([
+        '{"severity":"INFO","status":503,"latency_ms":' + latency_json + '}',
+        _rec("INFO", status_code=200, latency_ms=125),
+        "malformed log line",
+    ])
+    accepted = []
+
+    def put_metric_data(*, Namespace, MetricData):
+        if any(not math.isfinite(metric["Value"]) for metric in MetricData):
+            raise ValueError("non-finite metric value")
+        accepted.extend(MetricData)
+
+    cw_mock.put_metric_data.side_effect = put_metric_data
+    result = app.lambda_handler(_event(), None)
+
+    assert result["filesProcessed"] == 1
+    cw_mock.put_metric_data.assert_called_once()
+    assert {m["MetricName"]: m["Value"] for m in accepted if m.get("Dimensions")} == {
+        "ErrorsSeen": 0,
+        "RecordsProcessed": 2,
+        "MalformedLines": 1,
+        "ServerErrors5xx": 1,
+        "ErrorRate": 0.0,
+        "LatencyP99": 125,
+    }
+    assert [m["Value"] for m in accepted if m["MetricName"] == "LatencyP99"] == [125, 125]
+    sns_mock.publish.assert_not_called()
+
+
+@pytest.mark.parametrize("sample", [{}, {"latency_ms": "Infinity"}])
+def test_no_latency_samples_means_no_latency_metric(sample):
+    _s3_object([_rec("INFO", "ok", **sample), _rec("INFO", "fine")])
 
     app.lambda_handler(_event(), None)
 

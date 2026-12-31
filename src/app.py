@@ -182,14 +182,14 @@ def _status_code(record):
 
 
 def _latency_ms(record):
-    """Latency in ms from a record, or None if absent/unparseable."""
+    """Finite, non-negative latency in ms, or None if no usable sample exists."""
     for field in ("latency_ms", "duration_ms"):
         if field in record:
             try:
                 value = float(record[field])
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 continue
-            if value >= 0:
+            if math.isfinite(value) and value >= 0:
                 return value
     return None
 
