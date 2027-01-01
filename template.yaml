@@ -54,6 +54,20 @@ Resources:
         IgnorePublicAcls: true
         RestrictPublicBuckets: true
 
+  AlertDeliveries:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: AlertId
+          AttributeType: S
+      KeySchema:
+        - AttributeName: AlertId
+          KeyType: HASH
+      TimeToLiveSpecification:
+        AttributeName: ExpiresAt
+        Enabled: true
+
   AlertsTopic:
     Type: AWS::SNS::Topic
     Properties:
@@ -71,6 +85,8 @@ Resources:
       Environment:
         Variables:
           SNS_TOPIC_ARN: !Ref AlertsTopic
+          ALERT_TABLE: !Ref AlertDeliveries
+          ALERT_DEDUP_SECONDS: "86400"
           METRIC_NAMESPACE: !Ref MetricNamespace
           ERROR_SUMMARY_LIMIT: "5"
           EXPECTED_SUFFIX: !Ref LogSuffix
@@ -95,7 +111,14 @@ Resources:
               Effect: Allow
               Action:
                 - s3:GetObject
+                - s3:GetObjectVersion
               Resource: !Sub "${LogsBucket.Arn}/*"
+            - Sid: TrackAlertDeliveries
+              Effect: Allow
+              Action:
+                - dynamodb:PutItem
+                - dynamodb:DeleteItem
+              Resource: !GetAtt AlertDeliveries.Arn
             - Sid: PublishAlerts
               Effect: Allow
               Action:

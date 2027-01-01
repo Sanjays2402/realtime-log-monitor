@@ -30,7 +30,8 @@ cw_mock = MagicMock(name="cloudwatch")
 
 
 def _fake_client(name, *args, **kwargs):
-    return {"s3": s3_mock, "sns": sns_mock, "cloudwatch": cw_mock}[name]
+    return {"s3": s3_mock, "sns": sns_mock, "cloudwatch": cw_mock,
+            "dynamodb": MagicMock(name="dynamodb")}[name]
 
 
 boto3.client = _fake_client
@@ -194,6 +195,121 @@ def test_many_errors_consolidated_into_one_email_with_overflow_note():
     assert "+2 more error(s)" in body
 
 
+@pytest.fixture
+def alert_table(monkeypatch):
+    """Keep the fake table across invocations, including failed attempts."""
+    from botocore.exceptions import ClientError
+
+    items = {}
+    table = MagicMock()
+
+    def put_item(Item, ExpressionAttributeValues, **kwargs):
+        key = Item["AlertId"]["S"]
+        old = items.get(key)
+        now = ExpressionAttributeValues.get(":now")
+        if now:
+            assert kwargs["ReturnValuesOnConditionCheckFailure"] == "ALL_OLD"
+            assert kwargs["ConditionExpression"] == (
+                "attribute_not_exists(AlertId) OR ExpiresAt <= :now"
+            )
+        if now and old and int(old["ExpiresAt"]["N"]) > int(now["N"]):
+            raise ClientError({
+                "Error": {"Code": "ConditionalCheckFailedException"},
+                "Item": old,
+            }, "PutItem")
+        if not now:
+            assert old["ClaimId"] == ExpressionAttributeValues[":claim"]
+        items[key] = Item
+
+    def delete_item(Key, ExpressionAttributeValues, **kwargs):
+        old = items.pop(Key["AlertId"]["S"])
+        assert old["ClaimId"] == ExpressionAttributeValues[":claim"]
+
+    table.put_item.side_effect = put_item
+    table.delete_item.side_effect = delete_item
+    monkeypatch.setattr(app, "ALERT_TABLE", "test-alerts")
+    monkeypatch.setattr(app, "dynamodb", table)
+    return items
+
+
+def test_retry_of_failed_second_file_sends_first_alert_once(alert_table):
+    event = _event(key="app/first.jsonl")
+    event["Records"][0]["s3"]["object"]["versionId"] = "v1"
+    event["Records"].extend(_event(key="app/second.jsonl")["Records"])
+
+    def read(Key, **kwargs):
+        if Key == "app/second.jsonl":
+            raise RuntimeError("read failed")
+        return {"Body": io.BytesIO(json.dumps(_rec("ERROR")).encode())}
+
+    s3_mock.get_object.side_effect = read
+    for _ in range(3):
+        with pytest.raises(RuntimeError, match="read failed"):
+            app.lambda_handler(event, None)
+
+    assert sns_mock.publish.call_count == 1
+    assert sum(c.kwargs["Key"] == "app/second.jsonl"
+               for c in s3_mock.get_object.call_args_list) == 3
+    assert s3_mock.get_object.call_args_list[0].kwargs["VersionId"] == "v1"
+
+
+@pytest.mark.parametrize("identity", ["versionId", "sequencer"])
+def test_overwrites_are_distinct_and_expired_items_do_not_block(alert_table, identity):
+    event = _event()
+    for value in ("A", "A", "B"):
+        event["Records"][0]["s3"]["object"][identity] = value
+        _s3_object([_rec("ERROR")])
+        app.lambda_handler(event, None)
+    assert sns_mock.publish.call_count == 2
+    for item in alert_table.values():
+        item["ExpiresAt"] = {"N": "0"}
+    _s3_object([_rec("ERROR")])
+    app.lambda_handler(event, None)
+    assert sns_mock.publish.call_count == 3
+
+
+def test_failed_publish_releases_claim_for_retry(alert_table):
+    event = _event()
+    event["Records"][0]["s3"]["object"]["sequencer"] = "AA"
+    sns_mock.publish.side_effect = [RuntimeError("SNS throttled"), {}]
+    _s3_object([_rec("ERROR")])
+    with pytest.raises(RuntimeError, match="SNS throttled"):
+        app.lambda_handler(event, None)
+    assert not alert_table
+    for _ in range(2):
+        _s3_object([_rec("ERROR")])
+        app.lambda_handler(event, None)
+    assert sns_mock.publish.call_count == 2
+
+
+def test_in_flight_claim_requests_retry_instead_of_publishing_twice(alert_table):
+    from botocore.exceptions import ClientError
+
+    event = _event()
+    event["Records"][0]["s3"]["object"].update(versionId="null", sequencer="BA")
+    context = MagicMock()
+    context.get_remaining_time_in_millis.return_value = 30000
+    _s3_object([_rec("ERROR")])
+
+    def concurrent_publish(**kwargs):
+        _s3_object([_rec("ERROR")])
+        with pytest.raises(ClientError, match="ConditionalCheckFailedException"):
+            app.lambda_handler(event, context)
+
+    sns_mock.publish.side_effect = concurrent_publish
+    app.lambda_handler(event, context)
+    assert sns_mock.publish.call_count == 1
+    assert "VersionId" not in s3_mock.get_object.call_args.kwargs
+
+
+def test_event_without_revision_does_not_hide_later_alerts(alert_table):
+    for _ in range(2):
+        _s3_object([_rec("ERROR")])
+        app.lambda_handler(_event(), None)
+    assert sns_mock.publish.call_count == 2
+    assert not alert_table
+
+
 def test_sns_failure_raises_for_retry():
     _s3_object([_rec("ERROR", "kaboom")])
     sns_mock.publish.side_effect = RuntimeError("SNS throttled")
@@ -260,6 +376,11 @@ def test_template_yaml_smoke_check():
     assert fn_props["Handler"] == "app.lambda_handler"
     env = fn_props["Environment"]["Variables"]
     assert "SNS_TOPIC_ARN" in env and "METRIC_NAMESPACE" in env
+    assert env["ALERT_TABLE"] == "AlertDeliveries"
+    assert env["ALERT_DEDUP_SECONDS"] == "86400"
+    table = resources["AlertDeliveries"]["Properties"]
+    assert table["TimeToLiveSpecification"] == {"Enabled": True, "AttributeName": "ExpiresAt"}
+    assert table["KeySchema"] == [{"AttributeName": "AlertId", "KeyType": "HASH"}]
     # Detector thresholds are configurable via environment variables.
     assert env["FIVEXX_THRESHOLD"] == "5"
     assert env["ERROR_RATE_THRESHOLD"] == "0.10"

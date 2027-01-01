@@ -40,22 +40,35 @@ Built with AWS SAM (Python 3.12). Everything is free-tier friendly.
    are also emitted per file so the alarm and dashboard can aggregate across
    files and services. A CloudWatch dashboard (errors, 5xx, error rate,
    latency p99, Lambda invocations) is provisioned with the stack.
-6. **Retry semantics.** A total S3 read failure or SNS publish failure raises,
-   so Lambda's async retry reprocesses the object. Metric emission is
-   best-effort so a CloudWatch hiccup never blocks an alert.
+6. **Retries.** A read or publish failure raises so Lambda retries the
+   event, including any files it already processed. Before sending an alert,
+   the function reserves a DynamoDB item for the bucket, decoded key and
+   S3 version ID (or sequencer). It reads the notified version when available.
+   A retry still emits metrics but skips an alert already marked sent.
+   A new upload to the same key can alert again.
 
-The IAM role is least-privilege: `s3:GetObject` on the logs bucket only,
-`sns:Publish` on the alert topic only, `cloudwatch:PutMetricData` scoped to
-the pipeline's namespace via condition, plus its own log group.
+A failed publish releases the reservation. An unfinished reservation expires
+when that invocation times out. A concurrent delivery raises for retry until
+the first delivery finishes. Expired items can be reused before DynamoDB
+removes them. Events without a version ID or sequencer keep the previous
+behavior to avoid hiding new alerts. SNS and DynamoDB do not share a
+transaction, so a crash after SNS accepts a message but before the sent
+marker is saved can still result in a duplicate.
+
+The role can read objects and object versions in the logs bucket, put and
+delete items in the alert table, publish to the alert topic, emit metrics in
+the pipeline's namespace and write its logs.
 
 ## Configuration
 
-Detector thresholds are Lambda environment variables (set in
+Thresholds and alert settings are Lambda environment variables (set in
 `template.yaml`, no code change needed to tune):
 
 | Variable | Default | Meaning |
 |---|---|---|
 | `ERROR_SUMMARY_LIMIT` | `5` | Max error summaries listed in the alert email |
+| `ALERT_TABLE` | SAM table reference | DynamoDB alert records. Omitting it disables deduplication. |
+| `ALERT_DEDUP_SECONDS` | `86400` | Seconds to remember a successful publish |
 | `FIVEXX_THRESHOLD` | `5` | 5xx `status_code` responses per file that trip the 5xx-spike detector |
 | `ERROR_RATE_THRESHOLD` | `0.10` | Error fraction of records that trips the error-rate detector |
 | `LATENCY_P99_THRESHOLD_MS` | `2000` | p99 of `latency_ms`/`duration_ms` (ms) that trips the latency detector |
@@ -126,11 +139,11 @@ Useful flags: `--burst-at 0.6` (where in the file the burst lands),
 | All-OK file | Upload `.jsonl` with no `ERROR`s | No email; metrics still emitted (`ErrorsSeen = 0`) |
 | Malformed lines | Mix garbage lines / bad JSON into the file | File still processed; `MalformedLines` counts them; valid errors still alert |
 | Large file | Upload a multi-MB `.jsonl` (within the 2 min timeout) | Processed line-by-line; alert lists first 5 errors + overflow note |
-| Permission error | Revoke the role's `s3:GetObject` (or delete the object mid-flight) | Handler raises → Lambda async retry; error visible in CloudWatch Logs |
+| Permission error | Simulate a denied read of the notified version | Handler raises → Lambda async retry; error visible in CloudWatch Logs |
 | Alarm firing | Upload files totaling ≥ `ErrorThreshold` errors in 5 min | `error-spike` alarm → `ALARM` → SNS email; returns to `OK` afterwards |
 | Detectors | Upload `demo-logs.jsonl` from the generator script | One email with `[5xx_spike] [error_rate] [latency_p99]` in the subject; `ServerErrors5xx`, `ErrorRate`, `LatencyP99` metrics emitted |
 | Dashboard | Deploy the stack, open CloudWatch → Dashboards | `<stack>-log-monitor` shows errors, 5xx, error rate, latency p99, invocations |
-| Duplicate event | Same object notification delivered twice | Idempotent-ish: second run re-emits metrics and re-sends the email (documented; add a DynamoDB dedupe table if this matters to you) |
+| Duplicate event | Deliver the same S3 notification twice | The retry emits metrics and skips the previously sent alert within the retention window |
 
 Run the unit suite (all AWS clients mocked, no credentials needed):
 
@@ -147,12 +160,12 @@ python3 -m pytest tests/ -q
 | SNS | 1,000 email publishes / mo | One email per error-containing file |
 | CloudWatch | 10 metrics, 10 alarms, 5 GB logs | 6 metric names, 1 alarm, 1 dashboard, small log volume |
 
-Realistic monthly cost at hobby scale: **$0**.
+The on-demand DynamoDB table adds two writes per successful alert plus
+conditional requests on retries. Charges depend on usage.
 
 ## Enhancement ideas
 
 - Fan out alerts to Slack via AWS Chatbot in addition to email.
-- Add a DynamoDB dedupe table (object ETag) to make duplicate deliveries a no-op.
 - Compress/archive processed files to a second bucket with a lifecycle rule.
 - Split `LogProcessor` into parse + alert steps with SQS for backpressure on huge files.
 - Add per-service alarms (e.g. `payments` errors) using metric math.
