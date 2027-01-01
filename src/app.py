@@ -20,14 +20,18 @@ failed SNS publish also raises for the same reason. Metric emission is
 best-effort so a CloudWatch hiccup never blocks an alert.
 """
 
+import hashlib
 import io
 import json
 import math
 import os
+import time
 import urllib.parse
+import uuid
 from datetime import datetime, timezone
 
 import boto3
+from botocore.exceptions import ClientError
 
 # ---------------------------------------------------------------------------
 # Configuration (all overridable via Lambda environment variables)
@@ -49,6 +53,8 @@ def _float_env(name, default):
 
 
 SNS_TOPIC_ARN = os.environ.get("SNS_TOPIC_ARN", "")
+ALERT_TABLE = os.environ.get("ALERT_TABLE", "")
+ALERT_DEDUP_SECONDS = max(1, _int_env("ALERT_DEDUP_SECONDS", 86400))
 METRIC_NAMESPACE = os.environ.get("METRIC_NAMESPACE", "LogMonitoring")
 ERROR_SUMMARY_LIMIT = _int_env("ERROR_SUMMARY_LIMIT", 5)
 EXPECTED_SUFFIX = os.environ.get("EXPECTED_SUFFIX", ".jsonl")
@@ -63,6 +69,7 @@ LATENCY_P99_THRESHOLD_MS = _float_env("LATENCY_P99_THRESHOLD_MS", 2000.0)
 # ---------------------------------------------------------------------------
 s3 = boto3.client("s3")
 sns = boto3.client("sns")
+dynamodb = boto3.client("dynamodb") if ALERT_TABLE else None
 cloudwatch = boto3.client("cloudwatch")
 
 
@@ -252,10 +259,52 @@ def _detect(records):
     return findings, stats
 
 
-def _process_object(bucket, key):
+def _publish_alert(subject, message, alert_id, context):
+    """Reserve this delivery before SNS and retain only successful sends."""
+    request = dict(TopicArn=SNS_TOPIC_ARN, Subject=subject[:100], Message=message)
+    if not ALERT_TABLE or not alert_id:
+        sns.publish(**request)
+        return True
+
+    now = int(time.time())
+    # An interrupted invocation must not suppress alerts for the entire TTL.
+    lease = math.ceil(context.get_remaining_time_in_millis() / 1000) if context else 120
+    key = {"AlertId": {"S": alert_id}}
+    claim = {"S": uuid.uuid4().hex}
+    try:
+        dynamodb.put_item(
+            TableName=ALERT_TABLE,
+            Item={**key, "ClaimId": claim, "ExpiresAt": {"N": str(now + lease + 1)}},
+            ConditionExpression="attribute_not_exists(AlertId) OR ExpiresAt <= :now",
+            ExpressionAttributeValues={":now": {"N": str(now)}},
+            ReturnValuesOnConditionCheckFailure="ALL_OLD",
+        )
+    except ClientError as exc:
+        if (exc.response["Error"]["Code"] == "ConditionalCheckFailedException"
+                and exc.response.get("Item", {}).get("Sent") == {"BOOL": True}):
+            return False
+        # Another invocation may still fail. Let Lambda retry in that case.
+        raise
+
+    owned = dict(TableName=ALERT_TABLE, ConditionExpression="ClaimId = :claim",
+                 ExpressionAttributeValues={":claim": claim})
+    try:
+        sns.publish(**request)
+    except Exception:
+        dynamodb.delete_item(Key=key, **owned)
+        raise
+
+    expires = int(time.time()) + ALERT_DEDUP_SECONDS
+    dynamodb.put_item(Item={**key, "Sent": {"BOOL": True},
+                            "ExpiresAt": {"N": str(expires)}}, **owned)
+    return True
+
+
+def _process_object(bucket, key, version_id=None, sequencer=None, context=None):
     """Download, parse and analyze one log object. Raises on total read
     failure (so the event is retried) or on SNS publish failure."""
-    response = s3.get_object(Bucket=bucket, Key=key)  # raises on failure
+    version = {"VersionId": version_id} if version_id and version_id != "null" else {}
+    response = s3.get_object(Bucket=bucket, Key=key, **version)
     body = response["Body"]
     if hasattr(body, "read"):
         stream = body
@@ -307,9 +356,12 @@ def _process_object(bucket, key):
             subject += f" [{finding['detector']}]"
         message = _build_alert(bucket, key, error_count, error_summaries,
                                shown, processed, malformed, findings)
-        sns.publish(TopicArn=SNS_TOPIC_ARN, Subject=subject[:100],
-                    Message=message)
-        _log("info", "alert_sent", bucket=bucket, key=key,
+        alert_id = None
+        if version or sequencer:
+            identity = [bucket, key, version or {"Sequencer": sequencer}]
+            alert_id = hashlib.sha256(json.dumps(identity).encode()).hexdigest()
+        sent = _publish_alert(subject, message, alert_id, context)
+        _log("info", "alert_sent" if sent else "alert_duplicate", bucket=bucket, key=key,
              errors=error_count, shown=len(shown),
              detectors=[f["detector"] for f in findings])
     else:
@@ -327,7 +379,8 @@ def lambda_handler(event, context):
     for record in event.get("Records", []):
         s3info = record.get("s3", {})
         bucket = s3info.get("bucket", {}).get("name")
-        key = s3info.get("object", {}).get("key")
+        obj = s3info.get("object", {})
+        key = obj.get("key")
         if not bucket or not key:
             raise ValueError(f"Malformed S3 event record: {record!r}")
         key = urllib.parse.unquote_plus(key)
@@ -340,6 +393,7 @@ def lambda_handler(event, context):
         _log("info", "processing_file", bucket=bucket, key=key)
         # Any exception here (S3 read failure, SNS failure) propagates so
         # Lambda's async retry reprocesses the object.
-        results.append(_process_object(bucket, key))
+        results.append(_process_object(bucket, key, obj.get("versionId"),
+                                       obj.get("sequencer"), context))
 
     return {"statusCode": 200, "filesProcessed": len(results)}
